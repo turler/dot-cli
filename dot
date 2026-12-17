@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""dot — giao task cho ChatGPT Dot qua API nội bộ (giống Codex CLI /dot).
+
+Auth: token ChatGPT trong ~/.codex/auth.json (chạy `codex login` trước).
+  dot info                       # Dot chính + room id
+  dot tail [-n 10]               # tin gần nhất
+  dot send "task..." [--wait] [--timeout 1800] [--reply-to MSG_ID]
+  dot wait --after MSG_ID [--timeout 1800]
+Env: DOT_ROOM, CODEX_HOME, DOT_BASE
+"""
+import argparse, base64, json, os, sys, time, uuid, urllib.request, urllib.error, urllib.parse
+
+BASE = os.environ.get("DOT_BASE", "https://chatgpt.com/backend-api").rstrip("/")
+AUTH = os.path.join(os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex")), "auth.json")
+
+
+def _claims(jwt):
+    p = jwt.split(".")[1]
+    p += "=" * (-len(p) % 4)
+    return json.loads(base64.urlsafe_b64decode(p))
+
+
+def auth():
+    d = json.load(open(AUTH))
+    t = d.get("tokens") or {}
+    if d.get("auth_mode") != "chatgpt" or not t.get("access_token"):
+        sys.exit("Chưa login ChatGPT: chạy `codex login`.")
+    c = _claims(t["access_token"])
+    if c.get("exp", 0) < time.time() + 60:
+        sys.exit("Access token hết hạn: mở codex một lần để refresh rồi chạy lại.")
+    a = c.get("https://api.openai.com/auth", {})
+    return t["access_token"], (t.get("account_id") or a.get("chatgpt_account_id"))
+
+
+TOKEN, ACCT = auth()
+H = {"Authorization": "Bearer " + TOKEN, "ChatGPT-Account-Id": ACCT,
+     "originator": "codex_cli_rs", "User-Agent": "codex_cli_rs",
+     "Accept": "application/json", "Content-Type": "application/json"}
+
+
+def call(method, path, body=None, q=None):
+    qs = urllib.parse.urlencode({k: v for k, v in (q or {}).items() if v is not None})
+    url = BASE + path + ("?" + qs if qs else "")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=H, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        sys.exit(f"HTTP {e.code} {method} {path}: {e.read()[:400].decode(errors='replace')}")
+
+
+def primary():
+    r = call("GET", "/tbo/primary")
+    sel, prof = r.get("selection") or {}, r.get("profile") or {}
+    room = os.environ.get("DOT_ROOM") or sel.get("messaging_room_id") or prof.get("messaging_room_id")
+    if not room:
+        sys.exit("Không tìm thấy room của Dot chính.")
+    return room, prof
+
+
+def text_of(m):
+    c = m.get("content") or {}
+    if isinstance(c, str):
+        try:
+            c = json.loads(c)
+        except Exception:
+            return c
+    return c.get("text") or ""
+
+
+def page(room, n=20, after=None):
+    return call("GET", f"/messaging/rooms/{room}/messages", q={"limit": min(n, 32), "after": after}).get("items", [])
+
+
+def fmt(m, me):
+    who = "TÔI" if m.get("account_user_id") == me else "DOT"
+    return f"[{m['created_at'][:19]}] {who} id={m['id']}\n{text_of(m)}\n"
+
+
+def wait_reply(room, after_id, me, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        got = [m for m in page(room, 32, after=after_id)
+               if m.get("account_user_id") != me and not m.get("deleted_at")]
+        if got:
+            return got
+        time.sleep(10)
+    sys.exit(f"Hết {timeout}s chưa thấy Dot trả lời.")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("info")
+    t = sp.add_parser("tail"); t.add_argument("-n", type=int, default=10)
+    s = sp.add_parser("send"); s.add_argument("text"); s.add_argument("--wait", action="store_true")
+    s.add_argument("--timeout", type=int, default=1800); s.add_argument("--reply-to")
+    w = sp.add_parser("wait"); w.add_argument("--after", required=True)
+    w.add_argument("--timeout", type=int, default=1800)
+    a = ap.parse_args()
+
+    room, prof = primary()
+    # Tin do người dùng gửi (từ client) có request_id; Dot thì không.
+    me = next((m["account_user_id"] for m in page(room, 32) if m.get("request_id")), None)
+
+    if a.cmd == "info":
+        print(json.dumps({"room": room, "dot_id": prof.get("id"), "name": prof.get("display_name"), "me": me},
+                         ensure_ascii=False, indent=1))
+    elif a.cmd == "tail":
+        for m in page(room, a.n)[-a.n:]:
+            print(fmt(m, me))
+    elif a.cmd == "send":
+        rid = str(uuid.uuid4())
+        body = {"content": {"text": a.text, "attachments": []}, "request_id": rid, "idempotency_token": rid}
+        if a.reply_to:
+            body["reply_to"] = {"message_id": a.reply_to}
+        m = call("POST", f"/messaging/rooms/{room}/messages", body)
+        me = m.get("account_user_id") or me
+        print(f"SENT id={m.get('id')}")
+        if a.wait:
+            for r in wait_reply(room, m["id"], me, a.timeout):
+                print(fmt(r, me))
+    elif a.cmd == "wait":
+        for r in wait_reply(room, a.after, me, a.timeout):
+            print(fmt(r, me))
+
+
+if __name__ == "__main__":
+    main()
